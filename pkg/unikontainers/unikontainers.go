@@ -1677,12 +1677,55 @@ func (u *Unikontainer) isRunning() bool {
 	return state == "running"
 }
 
-// getNetworkType checks if current container is a knative user-container
+// getNetworkType returns "static", a private address behind NAT for the guest,
+// when other containers of the pod need the network of the pod while the guest
+// runs: the user-container of Knative, next to queue-proxy, and a step of Argo
+// Workflows, next to wait. Every other container keeps the "dynamic" network,
+// and so does a container that shares the network of the host, so that urunc
+// never adds NAT rules to the host.
 func (u Unikontainer) getNetworkType() string {
+	if !u.hasOwnNetNS() {
+		return "dynamic"
+	}
 	if u.Spec.Annotations[annotCRICntrName] == criUserCntr {
 		return "static"
 	}
+	if u.Spec.Process != nil && len(u.Spec.Process.Args) > 0 &&
+		filepath.Base(u.Spec.Process.Args[0]) == "argoexec" {
+		return "static"
+	}
 	return "dynamic"
+}
+
+func (u Unikontainer) hasOwnNetNS() bool {
+	if u.Spec.Linux == nil {
+		return false
+	}
+	for _, ns := range u.Spec.Linux.Namespaces {
+		if ns.Type == specs.NetworkNamespace {
+			return !isHostNetNS(ns.Path)
+		}
+	}
+	return false
+}
+
+// isHostNetNS reports whether path is the network namespace of the host. The
+// containers of a pod with hostNetwork join the network namespace of the pause
+// container, which is the one of the host. An empty path is a new namespace.
+// If the namespaces cannot be compared, it reports true.
+func isHostNetNS(path string) bool {
+	if path == "" {
+		return false
+	}
+	ns, err := os.Stat(path)
+	if err != nil {
+		return true
+	}
+	host, err := os.Stat("/proc/1/ns/net")
+	if err != nil {
+		return true
+	}
+	return os.SameFile(ns, host)
 }
 
 // hostnameFileMax bounds how much of the file mounted at /etc/hostname is read.

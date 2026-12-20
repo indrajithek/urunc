@@ -381,3 +381,40 @@ func TestMonitorResolvConfMount(t *testing.T) {
 	_, ok = monitorResolvConfMount(&hypervisors.Qemu{}, mounts)
 	assert.False(t, ok, "a tap-based monitor mounts none")
 }
+
+func TestGetNetworkType(t *testing.T) {
+	t.Parallel()
+	// A file stands in for the bind mount of the network namespace of a pod.
+	podNetNS := filepath.Join(t.TempDir(), "cni-1234")
+	require.NoError(t, os.WriteFile(podNetNS, nil, 0o600))
+	netNS := func(path string) *specs.Linux {
+		return &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: path}}}
+	}
+	argoStep := []string{"/var/run/argo/argoexec", "emissary", "--loglevel", "info", "--", "python", "/argo/staging/script"}
+	tests := []struct {
+		name  string
+		linux *specs.Linux
+		cntr  string
+		args  []string
+		want  string
+	}{
+		{name: "any container", linux: netNS(podNetNS), cntr: "app", args: []string{"/urunit", "/app"}, want: "dynamic"},
+		{name: "knative user-container", linux: netNS(podNetNS), cntr: "user-container", args: []string{"/app"}, want: "static"},
+		{name: "argo step", linux: netNS(podNetNS), cntr: "main", args: argoStep, want: "static"},
+		{name: "argo step without the init container", linux: netNS(podNetNS), cntr: "main", args: []string{"/argo-bin/bin/argoexec", "emissary", "--", "python"}, want: "static"},
+		{name: "argoexec as an argument", linux: netNS(podNetNS), cntr: "main", args: []string{"echo", "argoexec", "emissary"}, want: "dynamic"},
+		// /proc/self/ns/net is the node's namespace when the test runs.
+		{name: "network namespace of the host", linux: netNS("/proc/self/ns/net"), cntr: "main", args: argoStep, want: "dynamic"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			u := Unikontainer{Spec: &specs.Spec{
+				Linux:       tt.linux,
+				Annotations: map[string]string{annotCRICntrName: tt.cntr},
+				Process:     &specs.Process{Args: tt.args},
+			}}
+			assert.Equal(t, tt.want, u.getNetworkType())
+		})
+	}
+}
