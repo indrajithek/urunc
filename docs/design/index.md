@@ -74,9 +74,21 @@ The following figure shows the components of a `urunc` container:
 ## Networking
 
 `urunc` expects every container to run in a separate network namespace from
-the host's. At start, it creates a tap device in that namespace and connects it to
-the container's interface, so the sandbox's virtio-net device gets the
-container's network.
+the host's. At start, it creates a tap device in that namespace and connects it
+to the container's interface in one of two ways:
+
+- By default, the sandbox gets the container's address, and all the traffic of
+  the container's interface is redirected to the tap device with `tc`. This
+  works while the sandbox is the only user of the network of the pod.
+- When other containers of the pod need its network while the sandbox runs, the
+  sandbox gets a private address (`172.16.1.2/30`) behind NAT, and the container
+  keeps its own address. The connections of the sandbox leave with the address
+  of the container, and a new connection to the container goes to the sandbox,
+  unless another container of the pod listens on its port. The application in
+  the sandbox sees `172.16.1.2` as its address, and reaches the other containers
+  of the pod at `172.16.1.1`. This needs `iptables`; without it, the sandbox
+  starts without a network. (`urunc` uses this for the `user-container` of
+  [Knative](../tutorials/knative.md) and for the steps of Argo Workflows.)
 
 Host networking is therefore not supported: `nerdctl run --net=host`,
 `docker run --network host`, and Kubernetes pods with `hostNetwork: true`
