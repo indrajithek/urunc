@@ -24,7 +24,7 @@ import (
 	"github.com/urunc-dev/urunc/internal/constants"
 )
 
-var StaticIPAddr = fmt.Sprintf("%s/24", constants.StaticNetworkTapIP)
+var StaticIPAddr = fmt.Sprintf("%s/30", constants.StaticNetworkTapIP)
 
 type StaticNetwork struct {
 }
@@ -109,7 +109,7 @@ func (n StaticNetwork) NetworkSetup(uid uint32, gid uint32) (*UnikernelNetworkIn
 		EthDevice: Interface{
 			IP:             constants.StaticNetworkUnikernelIP,
 			DefaultGateway: constants.StaticNetworkTapIP,
-			Mask:           "255.255.255.0",
+			Mask:           "255.255.255.252",
 			Interface:      redirectLink.Attrs().Name, // or tap0_urunc?
 			MAC:            redirectLink.Attrs().HardwareAddr.String(),
 		},
