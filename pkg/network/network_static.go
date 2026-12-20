@@ -15,10 +15,10 @@
 package network
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/urunc-dev/urunc/internal/constants"
@@ -26,17 +26,52 @@ import (
 
 var StaticIPAddr = fmt.Sprintf("%s/30", constants.StaticNetworkTapIP)
 
+// StaticNetwork gives the guest a private address behind NAT. The pod keeps
+// its own address, so the containers of the pod that urunc hands over to runc,
+// such as queue-proxy of Knative or wait of Argo Workflows, keep their network
+// while the guest runs.
 type StaticNetwork struct {
 }
 
-// Apply the following rule:
-// iptables -t nat -A POSTROUTING -o <IF> -s <IP> -j MASQUERADE --wait 1
-// and write 1 to /proc/sys/net/ipv4/ip_forward to enable IP forwarding.
-func setNATRule(iface string, sourceIP string) error {
-	var args []string
-	var stdout, stderr bytes.Buffer
+// iptablesRule is one rule of the static network: the table it goes in (nat,
+// raw or filter) and the rest of its iptables arguments.
+type iptablesRule struct {
+	table string
+	args  []string
+}
 
-	path, err := exec.LookPath("iptables")
+// staticRules returns the iptables rules of the static network. eth is the
+// interface of the pod, podIP its address, and tap the tap device of the guest.
+//
+//   - MASQUERADE: the connections of the guest leave with the pod IP.
+//   - socket RETURN: a port that a container of the pod listens on stays in
+//     the pod.
+//   - DNAT for a TCP SYN: any other new TCP connection to the pod goes to the
+//     guest. Connections that the pod already has stay in the pod.
+//   - DNAT for the rest: UDP, ping and other protocols go to the guest.
+//   - raw DROP: the guest can send only from its own address.
+//   - raw DROP: the guest cannot reach 127.0.0.0/8 of the pod.
+//   - filter DROP: the address of the guest is reachable only from inside the
+//     pod.
+//
+// The rules are appended, after any rules that a service mesh added before.
+func staticRules(eth, tap, podIP string) []iptablesRule {
+	in := []string{"PREROUTING", "-i", eth, "-d", podIP}
+	toGuest := []string{"-j", "DNAT", "--to-destination", constants.StaticNetworkUnikernelIP}
+	return []iptablesRule{
+		{"nat", []string{"POSTROUTING", "-s", StaticIPAddr, "-o", eth, "-j", "MASQUERADE"}},
+		{"nat", slices.Concat(in, []string{"-m", "socket", "--nowildcard", "-j", "RETURN"})},
+		{"nat", slices.Concat(in, []string{"-p", "tcp", "--syn"}, toGuest)},
+		{"nat", slices.Concat(in, []string{"!", "-p", "tcp"}, toGuest)},
+		{"raw", []string{"PREROUTING", "-i", tap, "!", "-s", constants.StaticNetworkUnikernelIP, "-j", "DROP"}},
+		{"raw", []string{"PREROUTING", "-i", tap, "-d", "127.0.0.0/8", "-j", "DROP"}},
+		{"filter", []string{"FORWARD", "-o", tap, "-m", "conntrack", "--ctstate", "NEW",
+			"-m", "conntrack", "!", "--ctstate", "DNAT", "-j", "DROP"}},
+	}
+}
+
+func addStaticRules(eth, tap, podIP string) error {
+	iptables, err := exec.LookPath("iptables")
 	if err != nil {
 		return err
 	}
@@ -46,45 +81,26 @@ func setNATRule(iface string, sourceIP string) error {
 		return fmt.Errorf("failed to open /proc/sys/net/ipv4/ip_forward: %w", err)
 	}
 	defer file.Close()
-
-	_, err = file.WriteString("1")
-	if err != nil {
+	if _, err = file.WriteString("1"); err != nil {
 		return fmt.Errorf("failed to enable IP forwarding: %w", err)
 	}
-	netlog.Debug("Enabled IP forwarding")
 
-	args = append(args, path)
-	args = append(args, "-t")
-	args = append(args, "nat")
-	args = append(args, "-A")
-	args = append(args, "POSTROUTING")
-	args = append(args, "-s")
-	args = append(args, sourceIP)
-	args = append(args, "-o")
-	args = append(args, iface)
-	args = append(args, "-j")
-	args = append(args, "MASQUERADE")
-	args = append(args, "--wait")
-	args = append(args, "1")
-
-	cmd := exec.Cmd{
-		Path:   path,
-		Args:   args,
-		Stdout: &stdout,
-		Stderr: &stderr,
-	}
-	err = cmd.Run()
-	if err != nil {
-		switch err.(type) {
-		case *exec.ExitError:
-			return fmt.Errorf("iptables command %s failed: %s", cmd.String(), stderr.String())
-		default:
-			return err
+	var added []iptablesRule
+	for _, rule := range staticRules(eth, tap, podIP) {
+		check := slices.Concat([]string{"--wait", "1", "-t", rule.table, "-C"}, rule.args)
+		if exec.Command(iptables, check...).Run() == nil {
+			continue
 		}
+		add := slices.Concat([]string{"--wait", "1", "-t", rule.table, "-A"}, rule.args)
+		if out, err := exec.Command(iptables, add...).CombinedOutput(); err != nil {
+			for _, r := range added {
+				del := slices.Concat([]string{"--wait", "1", "-t", r.table, "-D"}, r.args)
+				_ = exec.Command(iptables, del...).Run()
+			}
+			return fmt.Errorf("iptables %s failed: %w: %s", strings.Join(add, " "), err, strings.TrimSpace(string(out)))
+		}
+		added = append(added, rule)
 	}
-
-	netlog.Debug("Applied iptables rule for NAT")
-
 	return nil
 }
 
@@ -100,7 +116,11 @@ func (n StaticNetwork) NetworkSetup(uid uint32, gid uint32) (*UnikernelNetworkIn
 	if err != nil {
 		return nil, err
 	}
-	err = setNATRule(redirectLink.Attrs().Name, StaticIPAddr)
+	ifInfo, err := getInterfaceInfo(redirectLink.Attrs().Name)
+	if err != nil {
+		return nil, err
+	}
+	err = addStaticRules(redirectLink.Attrs().Name, newTapDevice.Attrs().Name, ifInfo.IP)
 	if err != nil {
 		return nil, err
 	}
